@@ -17,6 +17,7 @@ porque el número de plazas cambia según el día de la semana.
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 from datetime import date
@@ -66,20 +67,94 @@ def fecha_desde_texto(texto) -> date | None:
 
 
 def _num(v, invalidas: list) -> float | None:
-    if v is None:
-        return None
-    if isinstance(v, bool):
+    if v is None or isinstance(v, bool):
         return None
     if isinstance(v, (int, float)):
-        return float(v)
+        return None if math.isnan(float(v)) else float(v)
     s = str(v).strip()
     if s.lower() in _SIN_DATO:
         return None
     try:
-        return float(s.replace(",", "."))
+        val = float(s.replace(",", "."))
+        return None if math.isnan(val) else val
     except ValueError:
         invalidas.append(s)
         return None
+
+
+def _igual_num(a: float | None, b: float | None) -> bool:
+    if a is None and b is None:
+        return True
+    if a is None or b is None:
+        return False
+    return a == b
+
+
+def _resolver_colisiones(registros: list[dict], advertencias: list[str]) -> list[dict]:
+    """
+    Detecta registros que caen en la misma llave (mercado, producto) dentro de la hoja.
+    - Si precio y var_pct coinciden: deduplica y avisa.
+    - Si difieren: conserva todos distinguiéndolos y avisa con fila y repr() original,
+      evitando que se pierdan variedades reales o que falle la llave primaria de SQLite.
+    """
+    grupos: dict[tuple[str, str], list[dict]] = {}
+    orden_claves: list[tuple[str, str]] = []
+    for reg in registros:
+        k = (reg["mercado"], reg["producto"])
+        if k not in grupos:
+            grupos[k] = []
+            orden_claves.append(k)
+        grupos[k].append(reg)
+
+    salida: list[dict] = []
+    usados: set[tuple[str, str]] = set()
+    for k in orden_claves:
+        items = grupos[k]
+        if len(items) == 1:
+            salida.append(items[0])
+            usados.add(k)
+            continue
+
+        unicos: list[dict] = []
+        for it in items:
+            dup = any(
+                _igual_num(it["precio"], u["precio"]) and _igual_num(it["var_pct"], u["var_pct"])
+                for u in unicos
+            )
+            if not dup:
+                unicos.append(it)
+
+        mercado, producto = k
+        filas_txt = ", ".join(f"fila {it['_fila']}:{it['_raw']!r}" for it in items)
+        if len(unicos) == 1:
+            advertencias.append(
+                f"Registro duplicado exacto en {mercado} / «{producto}» ({filas_txt}); se conservó uno."
+            )
+            salida.append(unicos[0])
+            usados.add(k)
+            continue
+
+        advertencias.append(
+            f"Colisión de nombre en {mercado} / «{producto}» ({filas_txt}); se conservaron todas las filas."
+        )
+        flags = {it["variedad_predominante"] for it in unicos}
+        contador_var = 2
+        for idx, it in enumerate(unicos):
+            nuevo_nombre = producto
+            if len(flags) == 2 and len(unicos) == 2:
+                if it["variedad_predominante"] == 1:
+                    nuevo_nombre = f"{producto} (predominante)"
+            elif idx > 0:
+                nuevo_nombre = f"{producto} (var. {contador_var})"
+                contador_var += 1
+            while (mercado, nuevo_nombre) in usados:
+                nuevo_nombre = f"{producto} (var. {contador_var})"
+                contador_var += 1
+            copia = dict(it)
+            copia["producto"] = nuevo_nombre
+            salida.append(copia)
+            usados.add((mercado, nuevo_nombre))
+    return salida
 
 
 def leer_anexo(origen, fecha: date | None = None) -> Anexo:
@@ -96,7 +171,7 @@ def leer_anexo(origen, fecha: date | None = None) -> Anexo:
         origen = str(origen)
     try:
         wb = load_workbook(origen, data_only=True)
-    except Exception as e:  # zip corrupto, no es xlsx, etc.
+    except Exception as e:
         raise ErrorDeFormato(f"No se pudo abrir el Excel: {e}") from e
     ws = wb["Boletín diario"] if "Boletín diario" in wb.sheetnames else wb.worksheets[0]
 
@@ -119,7 +194,8 @@ def leer_anexo(origen, fecha: date | None = None) -> Anexo:
         raise ErrorDeFormato("No encontré el encabezado «Precio $/Kg».")
 
     # 3) Plazas: cada celda con texto en la fila de encabezado abre un par (Precio, Var %)
-    columnas: list[tuple[int, str, str]] = []  # (columna del precio, mercado, ciudad)
+    columnas: list[tuple[int, str, str]] = []
+    vistos_mercado: set[str] = set()
     for c in range(2, ws.max_column + 1):
         v = ws.cell(fila_h, c).value
         if not (isinstance(v, str) and v.strip()):
@@ -130,13 +206,16 @@ def leer_anexo(origen, fecha: date | None = None) -> Anexo:
             advertencias.append(f"Plaza «{v.strip()}» sin columnas Precio/Var %; se omite.")
             continue
         mercado, ciudad = canon_mercado(v)
+        if mercado in vistos_mercado:
+            advertencias.append(f"Encabezado de plaza repetido: {v!r} → «{mercado}» (col {c}).")
+        vistos_mercado.add(mercado)
         columnas.append((c, mercado, ciudad))
     if not columnas:
         raise ErrorDeFormato("No encontré ninguna plaza en el encabezado.")
     ultima_col = columnas[-1][0] + 1
 
     # 4) Filas: clasificar en producto / texto suelto (grupo o nota al pie)
-    filas = []  # (fila, nombre, tiene_datos)
+    filas = []
     for r in range(fila_h + 2, ws.max_row + 1):
         nombre = ws.cell(r, 1).value
         if nombre is None or not str(nombre).strip():
@@ -148,7 +227,6 @@ def leer_anexo(origen, fecha: date | None = None) -> Anexo:
     grupo_actual, grupo_ok = None, True
     for i, (r, nombre, tiene) in enumerate(filas):
         if not tiene:
-            # Es grupo solo si la siguiente fila con texto es un producto; si no, nota al pie.
             siguiente_es_producto = i + 1 < len(filas) and filas[i + 1][2]
             if siguiente_es_producto:
                 grupo_actual, grupo_ok = canon_grupo(nombre)
@@ -169,6 +247,7 @@ def leer_anexo(origen, fecha: date | None = None) -> Anexo:
                     "grupo": grupo_actual, "producto": producto,
                     "variedad_predominante": int(predominante),
                     "precio": precio, "var_pct": var,
+                    "_fila": r, "_raw": nombre,
                 }
             )
 
@@ -176,9 +255,16 @@ def leer_anexo(origen, fecha: date | None = None) -> Anexo:
         ejemplos = ", ".join(sorted(set(invalidas))[:5])
         advertencias.append(f"{len(invalidas)} celdas con valor no numérico (ej.: {ejemplos}).")
 
-    df = pd.DataFrame(registros, columns=COLUMNAS)
+    registros = _resolver_colisiones(registros, advertencias)
+
     f = fecha or fecha_hoja
     if f is None:
         raise ErrorDeFormato("No hay fecha: ni se indicó ni aparece en la hoja.")
+
+    df = pd.DataFrame(
+        [{col: r[col] for col in COLUMNAS} for r in registros],
+        columns=COLUMNAS,
+    )
     df["fecha"] = f.isoformat()
-    return Anexo(fecha_hoja, df, [m for _, m, _ in columnas], advertencias)
+    mercados_unicos = list(dict.fromkeys(m for _, m, _ in columnas))
+    return Anexo(fecha_hoja, df, mercados_unicos, advertencias)
