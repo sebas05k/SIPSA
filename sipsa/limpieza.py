@@ -2,8 +2,8 @@
 limpieza.py — normalización de nombres.
 
 El DANE escribe los mismos mercados y productos de formas distintas según el día
-(saltos de línea, espacios dobles, asteriscos, mayúsculas). Aquí se reducen a una
-forma canónica para que una serie no se parta en dos.
+(saltos de línea, espacios dobles, caracteres invisibles, asteriscos, mayúsculas).
+Aquí se reducen a una forma canónica para que una serie no se parta en dos.
 """
 
 from __future__ import annotations
@@ -12,9 +12,27 @@ import re
 import unicodedata
 
 
+def _quitar_invisibles(s: str) -> str:
+    """
+    Elimina caracteres de formato invisibles (categoría Unicode Cf: ZWSP, BOM,
+    guion blando, marcas bidireccionales) y convierte controles (Cc) en espacio.
+    """
+    out = []
+    for c in s:
+        cat = unicodedata.category(c)
+        if cat == "Cf":
+            continue
+        if cat == "Cc":
+            out.append(" ")
+        else:
+            out.append(c)
+    return "".join(out)
+
+
 def limpiar_texto(s) -> str:
-    """Colapsa espacios y saltos de línea; deja 'Ciudad, Plaza' con una sola coma."""
+    """Colapsa espacios, invisibles y saltos de línea; deja 'Ciudad, Plaza' con una sola coma."""
     s = unicodedata.normalize("NFC", str(s or ""))
+    s = _quitar_invisibles(s)
     s = re.sub(r"\s+", " ", s).strip()
     return re.sub(r"\s*,\s*", ", ", s)
 
